@@ -1,0 +1,527 @@
+package videosnap
+
+import (
+	redis "api-service/config"
+	"api-service/lib/desks"
+	"api-service/lib/videosnap/setting"
+	storeconfig "api-service/lib/videosnap/store.config"
+	"api-service/utils"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"runtime"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// Global variables for FFmpeg process management and throttling
+var (
+	activeFFmpegPids       = make(map[string]uint)      // Tracks currently active FFmpeg PIDs
+	pidMutex               sync.Mutex                   // Mutex for activeFFmpegPids map
+	maxFFmpegProcesses     = 100                        // Reduced max concurrent FFmpeg processes (tune based on server capacity)
+	currentFFmpegProcesses int                          // Current count of running FFmpeg processes
+	processMutex           sync.Mutex                   // Mutex for currentFFmpegProcesses counter
+	jobQueue               = make(chan ffmpegJob, 1000) // Job queue for worker pool
+)
+
+type ffmpegJob struct {
+	gameNo    string
+	streamkey string
+	isImage   bool
+}
+
+// init starts worker pool and memory monitoring
+func init() {
+	// Start worker pool
+	for i := 0; i < 10; i++ { // 10 workers; adjust based on server capacity
+		go func() {
+			for job := range jobQueue {
+				if job.isImage {
+					snapShootImage(job.gameNo, job.streamkey)
+				} else {
+					_, _ = snapVideo(job.gameNo, job.streamkey) // Ignore errors for simplicity
+				}
+			}
+		}()
+	}
+
+	// Start periodic cleanup for activeFFmpegPids
+	go func() {
+		ticker := time.NewTicker(5 * time.Minute)
+		defer ticker.Stop()
+		for range ticker.C {
+			pidMutex.Lock()
+			for key, pid := range activeFFmpegPids {
+				proc, err := os.FindProcess(int(pid))
+				if err != nil || proc.Signal(syscall.Signal(0)) != nil {
+					delete(activeFFmpegPids, key)
+					utils.InfoLog(fmt.Sprintf("Cleaned up stale PID %d from activeFFmpegPids", pid), string(utils.SuccessMessage))
+				}
+			}
+			pidMutex.Unlock()
+		}
+	}()
+
+	// Start memory usage logging
+	go func() {
+		ticker := time.NewTicker(1 * time.Minute)
+		defer ticker.Stop()
+		for range ticker.C {
+			var m runtime.MemStats
+			runtime.ReadMemStats(&m)
+			utils.InfoLog(fmt.Sprintf("Memory Stats: Alloc=%vMB, TotalAlloc=%vMB, Sys=%vMB, NumGC=%v, ActiveFFmpegPids=%d, CurrentFFmpegProcesses=%d",
+				m.Alloc/1024/1024, m.TotalAlloc/1024/1024, m.Sys/1024/1024, m.NumGC, len(activeFFmpegPids), currentFFmpegProcesses), string(utils.SuccessMessage))
+		}
+	}()
+
+	// Enable pprof for profiling
+	go func() {
+		http.ListenAndServe(":6060", nil)
+	}()
+}
+
+// killFfmpegProcess attempts to gracefully shut down an FFmpeg process, then force kills it if necessary.
+func killFfmpegProcess(processId uint) error {
+	if processId == 0 {
+		return nil
+	}
+	proc, err := os.FindProcess(int(processId))
+	if err != nil {
+		return nil // Process already gone
+	}
+
+	// Attempt graceful shutdown with SIGINT
+	if err := proc.Signal(syscall.SIGINT); err != nil && err.Error() != "os: process already finished" {
+		utils.ErrorLog(nil, fmt.Sprintf("Failed to send SIGINT to PID %d: %v", processId, err))
+	}
+
+	// Wait for up to 2 seconds for graceful exit
+	timeout := time.After(2 * time.Second)
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-timeout:
+			// Force kill if process still exists
+			if err := proc.Signal(syscall.Signal(0)); err == nil {
+				if err := proc.Kill(); err != nil {
+					utils.ErrorLog(nil, fmt.Sprintf("Failed to forcefully kill PID %d: %v", processId, err))
+					return err
+				}
+				utils.InfoLog(fmt.Sprintf("Forcefully killed FFmpeg process with PID %d", processId), string(utils.SuccessMessage))
+			}
+			return nil
+		default:
+			if err := proc.Signal(syscall.Signal(0)); err != nil {
+				utils.InfoLog(fmt.Sprintf("FFmpeg process with PID %d exited gracefully or was already gone", processId), string(utils.SuccessMessage))
+				return nil
+			}
+		}
+		<-ticker.C
+	}
+}
+
+// SnapShootImage captures a single image from a video stream and stops any ongoing video recording.
+func SnapShootImage(gameNo string, streamkey string) {
+	QueueSnapShootImage(gameNo, streamkey)
+}
+
+// QueueSnapShootImage queues an image capture job
+func QueueSnapShootImage(gameNo, streamkey string) {
+	jobQueue <- ffmpegJob{gameNo: gameNo, streamkey: streamkey, isImage: true}
+}
+
+// snapShootImage is the internal implementation for image capture
+func snapShootImage(gameNo string, streamkey string) {
+	// Process Throttling
+	processMutex.Lock()
+	if currentFFmpegProcesses >= maxFFmpegProcesses {
+		processMutex.Unlock()
+		utils.WarnLog(fmt.Sprintf("snapShootImage: Too many FFmpeg processes running (%d/%d). Skipping image snap for %s:%s.",
+			currentFFmpegProcesses, maxFFmpegProcesses, streamkey, gameNo), string(utils.ErrorMessage))
+		return
+	}
+	currentFFmpegProcesses++
+	processMutex.Unlock()
+
+	// Ensure cleanup on function exit
+	defer func() {
+		processMutex.Lock()
+		currentFFmpegProcesses--
+		utils.InfoLog(fmt.Sprintf("Decremented total FFmpeg processes to %d after image snap.", currentFFmpegProcesses), string(utils.SuccessMessage))
+		processMutex.Unlock()
+	}()
+
+	// Get config stream from Redis
+	redisDeskKey := fmt.Sprintf("deskSetting:table:%s", streamkey)
+	tableSetting, err := redis.Get(redisDeskKey)
+	if err != nil {
+		utils.WarnLog(fmt.Sprintf("snapShootImage: [Skipped] No data from Redis for key %s: %v", redisDeskKey, err), string(utils.ErrorMessage))
+		return
+	}
+	var tableSnapSetting desks.DeskSettingResponseDTO
+	if tableSetting != "" {
+		if len(tableSetting) > 1_000_000 { // 1MB limit
+			utils.ErrorLog(nil, fmt.Sprintf("Redis data for key %s exceeds size limit", redisDeskKey))
+			return
+		}
+		if err := json.NewDecoder(strings.NewReader(tableSetting)).Decode(&tableSnapSetting); err != nil {
+			utils.WarnLog(fmt.Sprintf("snapShootImage: [Skipped] Unable to unmarshal desk setting from Redis for key %s: %v", redisDeskKey, err), string(utils.ErrorMessage))
+			return
+		}
+	}
+
+	var Server_ID uint
+	if tableSnapSetting.DeskStreamServer != 0 {
+		Server_ID = tableSnapSetting.DeskStreamServer
+	} else {
+		utils.InfoLog("Process using default stream server id=1", "")
+		Server_ID = 1
+	}
+
+	redisServerKey := fmt.Sprintf("videoSetting:server:%d", Server_ID)
+	videoConfig, err := redis.Get(redisServerKey)
+	if err != nil {
+		utils.ErrorLog(nil, fmt.Sprintf("snapShootImage: Failed to get server config from Redis for key %s: %v", redisServerKey, err))
+		return
+	}
+	if videoConfig == "" {
+		utils.ErrorLog(nil, fmt.Sprintf("snapShootImage: Video settings from Redis for key %s are empty", redisServerKey))
+		return
+	}
+	if len(videoConfig) > 1_000_000 { // 1MB limit
+		utils.ErrorLog(nil, fmt.Sprintf("Redis data for key %s exceeds size limit", redisServerKey))
+		return
+	}
+
+	var videoSnapSetting setting.VideoSnapSettingResponseDTO
+	if err := json.NewDecoder(strings.NewReader(videoConfig)).Decode(&videoSnapSetting); err != nil {
+		utils.ErrorLog(nil, fmt.Sprintf("snapShootImage: Failed to unmarshal video settings: %v", err))
+		return
+	}
+
+	// Path and Time Calculations
+	currentDate := time.Now().Format("20060102")
+	var outputDir, ImageOutputPath, VideoOutputPath strings.Builder
+	VideoAddr := fmt.Sprintf("%s%s%s", videoSnapSetting.Rtmp, streamkey, videoSnapSetting.Prefix)
+
+	if videoSnapSetting.FileName == "no" || videoSnapSetting.FileName == "" {
+		fmt.Fprintf(&outputDir, "%s/%s/%s", videoSnapSetting.OutputPath, currentDate, streamkey)
+		fmt.Fprintf(&ImageOutputPath, "%s/%s/%s/%s.jpeg", videoSnapSetting.OutputPath, currentDate, streamkey, gameNo)
+		fmt.Fprintf(&VideoOutputPath, "%s/%s/%s/%s.mp4", videoSnapSetting.OutputPath, currentDate, streamkey, gameNo)
+	} else {
+		fmt.Fprintf(&outputDir, "%s/%s/%s", videoSnapSetting.OutputPath, streamkey, gameNo)
+		fmt.Fprintf(&ImageOutputPath, "%s/%s/%s/1.jpeg", videoSnapSetting.OutputPath, streamkey, gameNo)
+		fmt.Fprintf(&VideoOutputPath, "%s/%s/%s/1.mp4", videoSnapSetting.OutputPath, streamkey, gameNo)
+	}
+
+	// Directory Creation
+	if _, err := os.Stat(outputDir.String()); os.IsNotExist(err) {
+		if err := os.MkdirAll(outputDir.String(), 0755); err != nil {
+			utils.ErrorLog(nil, fmt.Sprintf("snapShootImage: Failed to create directory %s: %v", outputDir.String(), err))
+			return
+		}
+		utils.InfoLog(fmt.Sprintf("Created directory: %s with permissions 755", outputDir.String()), string(utils.SuccessMessage))
+	}
+
+	utils.InfoLog(fmt.Sprintf("Preparing to run FFmpeg for image snap:\n- Input: %s\n- Output: %s", VideoAddr, ImageOutputPath.String()), string(utils.SuccessMessage))
+
+	// Stop previous video snap task
+	taskredisKey := fmt.Sprintf("task:snapshoot:%s", gameNo)
+	videoSnapTask, err := redis.Get(taskredisKey)
+	var videotask VideosnapResponseDTO
+	if err == nil && videoSnapTask != "" {
+		if len(videoSnapTask) > 1_000_000 { // 1MB limit
+			utils.ErrorLog(nil, fmt.Sprintf("Redis data for key %s exceeds size limit", taskredisKey))
+			return
+		}
+		if err := json.NewDecoder(strings.NewReader(videoSnapTask)).Decode(&videotask); err != nil {
+			utils.ErrorLog(nil, fmt.Sprintf("snapShootImage: Failed to unmarshal previous video task from Redis for key %s: %v", taskredisKey, err))
+		}
+	} else {
+		utils.WarnLog(fmt.Sprintf("snapShootImage: No previous video snap task found for %s or Redis error: %v", taskredisKey, err), string(utils.SuccessMessage))
+	}
+
+	if videotask.ProcessId != 0 {
+		if err := killFfmpegProcess(videotask.ProcessId); err != nil {
+			utils.InfoLog(fmt.Sprintf("Failed to kill previous video process with PID %d: %v", videotask.ProcessId, err), string(utils.ErrorMessage))
+		} else {
+			utils.InfoLog(fmt.Sprintf("Previous video process with PID %d ended for new image snap", videotask.ProcessId), string(utils.SuccessMessage))
+		}
+	}
+
+	// FFmpeg Command Setup
+	seekTimeString := fmt.Sprintf("%d", videoSnapSetting.AfterEnd)
+	command := exec.Command("ffmpeg",
+		"-i", VideoAddr,
+		"-ss", seekTimeString,
+		"-y",
+		"-f", "image2",
+		"-frames:v", "1",
+		"-hide_banner",
+		"-loglevel", "error",
+		ImageOutputPath.String(),
+	)
+
+	// Start the command
+	if err := command.Start(); err != nil {
+		utils.ErrorLog(fmt.Sprintf("Failed to start FFmpeg command for image snap: %v", err), string(utils.ErrorMessage))
+		return
+	}
+	currentPid := command.Process.Pid
+
+	// Goroutine to monitor FFmpeg process and clean up
+	go func() {
+		processKey := fmt.Sprintf("%s-%s-snap-%d", gameNo, streamkey, currentPid)
+		pidMutex.Lock()
+		activeFFmpegPids[processKey] = uint(currentPid)
+		pidMutex.Unlock()
+
+		defer func() {
+			pidMutex.Lock()
+			delete(activeFFmpegPids, processKey)
+			pidMutex.Unlock()
+			utils.InfoLog(fmt.Sprintf("Removed PID %d from activeFFmpegPids map with key %s", currentPid, processKey), string(utils.SuccessMessage))
+		}()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- command.Wait()
+		}()
+
+		select {
+		case err := <-done:
+			if err != nil {
+				utils.WarnLog(fmt.Sprintf("GameNo: %s | ffmpeg image process (PID: %d) terminated with error: %v", gameNo, currentPid, err), string(utils.ErrorMessage))
+			} else {
+				utils.InfoLog(fmt.Sprintf("GameNo: %s | ffmpeg image process (PID: %d) completed successfully", gameNo, currentPid), string(utils.SuccessMessage))
+			}
+		case <-time.After(5 * time.Second): // Increased timeout
+			utils.ErrorLog(fmt.Sprintf("GameNo: %s | ffmpeg image process (PID: %d) timed out after 5 seconds. Killing it.", gameNo, currentPid), string(utils.ErrorMessage))
+			killFfmpegProcess(uint(currentPid))
+		}
+
+		// Kill video process
+		killFfmpegProcess(videotask.ProcessId)
+
+		// File Upload
+		fileupload := []string{ImageOutputPath.String()}
+		if _, err := os.Stat(VideoOutputPath.String()); err == nil {
+			fileupload = append(fileupload, VideoOutputPath.String())
+		}
+		UploadPrefix := fmt.Sprintf("%s/%s", currentDate, streamkey)
+		storeconfig.UploadFilesToGCS(videoSnapSetting.BucketName, videoSnapSetting.ServiceAcccount, UploadPrefix, fileupload, videoSnapSetting.DeleteLocalStore)
+	}()
+}
+
+// SnapVideo initiates a video recording from a stream using FFmpeg.
+func SnapVideo(gameNo string, streamkey string) (processId int, err error) {
+	QueueSnapVideo(gameNo, streamkey)
+	return 0, nil // Return immediately; actual PID handled by worker
+}
+
+// QueueSnapVideo queues a video capture job
+func QueueSnapVideo(gameNo, streamkey string) {
+	jobQueue <- ffmpegJob{gameNo: gameNo, streamkey: streamkey, isImage: false}
+}
+
+// snapVideo is the internal implementation for video capture
+func snapVideo(gameNo string, streamkey string) (processId int, err error) {
+	processMutex.Lock()
+	if currentFFmpegProcesses >= maxFFmpegProcesses {
+		processMutex.Unlock()
+		utils.ErrorLog(nil, fmt.Sprintf("snapVideo: Too many FFmpeg processes running (%d/%d). Cannot start new video task for %s:%s.",
+			currentFFmpegProcesses, maxFFmpegProcesses, streamkey, gameNo))
+		return 0, fmt.Errorf("system busy: too many FFmpeg processes running")
+	}
+	currentFFmpegProcesses++
+	processMutex.Unlock()
+
+	// Ensure cleanup on function exit
+	defer func() {
+		processMutex.Lock()
+		currentFFmpegProcesses--
+		utils.InfoLog(fmt.Sprintf("Decremented total FFmpeg processes to %d after video snap.", currentFFmpegProcesses), string(utils.SuccessMessage))
+		processMutex.Unlock()
+	}()
+
+	redisDeskKey := fmt.Sprintf("deskSetting:table:%s", streamkey)
+	tableSetting, err := redis.Get(redisDeskKey)
+	if err != nil {
+		utils.InfoLog(fmt.Sprintf("snapVideo: [skipped] table no setting config desk key %s: %v", redisDeskKey, err), string(utils.WarningMessage))
+		return 0, fmt.Errorf("failed to get desk settings from Redis: %v", err)
+	}
+
+	var tableSnapSetting desks.DeskSettingResponseDTO
+	if tableSetting != "" {
+		if len(tableSetting) > 1_000_000 { // 1MB limit
+			utils.ErrorLog(nil, fmt.Sprintf("Redis data for key %s exceeds size limit", redisDeskKey))
+			return 0, fmt.Errorf("redis data exceeds size limit")
+		}
+		if err := json.NewDecoder(strings.NewReader(tableSetting)).Decode(&tableSnapSetting); err != nil {
+			utils.InfoLog(fmt.Sprintf("snapVideo: [skipped] No data (failed to unmarshal) from redis for key %s: %v", redisDeskKey, err), string(utils.WarningMessage))
+			return 0, fmt.Errorf("failed to unmarshal desk settings: %v", err)
+		}
+	}
+
+	var Server_ID uint
+	if tableSnapSetting.DeskStreamServer != 0 {
+		Server_ID = tableSnapSetting.DeskStreamServer
+	} else {
+		Server_ID = 1
+	}
+
+	redisServerKey := fmt.Sprintf("videoSetting:server:%d", Server_ID)
+	videoInfo, err := redis.Get(redisServerKey)
+	if err != nil {
+		return 0, fmt.Errorf("failed to get video settings from Redis for key %s: %v", redisServerKey, err)
+	}
+	if videoInfo == "" {
+		return 0, fmt.Errorf("video settings from Redis for key %s are empty", redisServerKey)
+	}
+	if len(videoInfo) > 1_000_000 { // 1MB limit
+		return 0, fmt.Errorf("redis data for key %s exceeds size limit", redisServerKey)
+	}
+
+	var videoSnapSetting setting.VideoSnapSettingResponseDTO
+	if err := json.NewDecoder(strings.NewReader(videoInfo)).Decode(&videoSnapSetting); err != nil {
+		return 0, fmt.Errorf("failed to unmarshal video settings: %v", err)
+	}
+
+	currentDate := time.Now().Format("20060102")
+	VideoAddr := fmt.Sprintf("%s%s%s", videoSnapSetting.Rtmp, streamkey, videoSnapSetting.Prefix)
+
+	var outputPath, outputDir strings.Builder
+	if videoSnapSetting.FileName == "no" || videoSnapSetting.FileName == "" {
+		fmt.Fprintf(&outputDir, "%s/%s/%s", videoSnapSetting.OutputPath, currentDate, streamkey)
+		fmt.Fprintf(&outputPath, "%s/%s/%s/%s.mp4", videoSnapSetting.OutputPath, currentDate, streamkey, gameNo)
+	} else {
+		fmt.Fprintf(&outputDir, "%s/%s/%s", videoSnapSetting.OutputPath, streamkey, gameNo)
+		fmt.Fprintf(&outputPath, "%s/%s/%s/1.mp4", videoSnapSetting.OutputPath, streamkey, gameNo)
+	}
+
+	utils.InfoLog(fmt.Sprintf("process using stream server id: %d | GameNo: %s | videoURL: %s", Server_ID, gameNo, VideoAddr), string(utils.SuccessMessage))
+
+	if _, err := os.Stat(outputDir.String()); os.IsNotExist(err) {
+		if err := os.MkdirAll(outputDir.String(), 0755); err != nil {
+			utils.ErrorLog(nil, fmt.Sprintf("error creating directory %s: %v", outputDir.String(), err))
+			return 0, fmt.Errorf("error creating directory: %v", err)
+		}
+		utils.InfoLog(fmt.Sprintf("Created directory: %s with permissions 755", outputDir.String()), string(utils.SuccessMessage))
+	}
+	//"-c", "copy",
+	tpadFilter := fmt.Sprintf("tpad=start_duration=%d:stop_duration=%d:color=black", videoSnapSetting.BeforeStart, videoSnapSetting.AfterEnd)
+	command := exec.Command("ffmpeg",
+		"-i", VideoAddr,
+		"-y",
+		"-f", "mp4",
+		"-c:v", "libx264",
+		"-vf", tpadFilter,
+		"-c:a", "aac",
+		"-preset", videoSnapSetting.VideoType,
+		"-s", videoSnapSetting.VideoSize,
+		"-t", fmt.Sprintf("%d", videoSnapSetting.Duration), // Applied to Input Stream
+		"-loglevel", "info",
+		outputPath.String(),
+	)
+
+	var outBuf, errBuf bytes.Buffer
+	command.Stdout = &outBuf
+	command.Stderr = &errBuf
+
+	if err := command.Start(); err != nil {
+		utils.ErrorLog(nil, fmt.Sprintf("GameNo: %s | failed to start ffmpeg process: %v", gameNo, err))
+		return 0, fmt.Errorf("failed to start FFmpeg process: %v", err)
+	}
+	pid := command.Process.Pid
+	utils.InfoLog(fmt.Sprintf("GameNo: %s | ffmpeg video recording process started with PID: %d", gameNo, pid), string(utils.SuccessMessage))
+
+	go func() {
+		processKey := fmt.Sprintf("%s-%s-video-%d", gameNo, streamkey, pid)
+		pidMutex.Lock()
+		activeFFmpegPids[processKey] = uint(pid)
+		pidMutex.Unlock()
+		defer func() {
+			pidMutex.Lock()
+			delete(activeFFmpegPids, processKey)
+			pidMutex.Unlock()
+			utils.InfoLog(fmt.Sprintf("Removed PID %d from activeFFmpegPids map with key %s", pid, processKey), string(utils.SuccessMessage))
+		}()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- command.Wait()
+		}()
+
+		select {
+		case err := <-done:
+			stderrOutput := errBuf.String()
+			stdoutOutput := outBuf.String()
+			if err != nil {
+				exitErr, ok := err.(*exec.ExitError)
+				if ok {
+					if exitErr.Sys() != nil {
+						if waitStatus, ok := exitErr.Sys().(syscall.WaitStatus); ok {
+							if waitStatus.Signal() == syscall.SIGKILL {
+								utils.ErrorLog(nil, fmt.Sprintf("GameNo: %s | ffmpeg video process (PID: %d) was killed by SIGKILL", gameNo, pid))
+								return
+							} else if waitStatus.Signal() == syscall.SIGINT {
+								utils.InfoLog(fmt.Sprintf("GameNo: %s | ffmpeg video process (PID: %d) was gracefully terminated by SIGINT", gameNo, pid), string(utils.SuccessMessage))
+								return
+							}
+						}
+					}
+
+					streamReadErrors := []string{
+						"Input/output error",
+						"No data received",
+						"Connection reset by peer",
+						"Protocol not found",
+						"Resource temporarily unavailable",
+						"Invalid data found when processing input",
+						"Broken pipe",
+						"Error reading data",
+						"Server returned 404 Not Found",
+						"Failed to open segment",
+						"Could not find codec parameters",
+						"Error while decoding stream",
+						"End of file",
+						"Undefined error",
+						"Input stream #0:0 has no data",
+						"Connection refused",
+						"Permission denied",
+					}
+					isStreamReadError := false
+					for _, pattern := range streamReadErrors {
+						if strings.Contains(stderrOutput, pattern) {
+							isStreamReadError = true
+							break
+						}
+					}
+
+					if isStreamReadError {
+						utils.ErrorLog(nil, fmt.Sprintf("GameNo: %s | ffmpeg video process (PID: %d) terminated due to video stream read error. Error: %v\nFFmpeg Stdout: %s\nFFmpeg Stderr: %s",
+							gameNo, pid, err, stdoutOutput, stderrOutput))
+					} else {
+						utils.WarnLog(nil, fmt.Sprintf("GameNo: %s | ffmpeg video process (PID: %d) terminated with generic error: %v", gameNo, pid, err))
+					}
+				} else {
+					utils.ErrorLog(nil, fmt.Sprintf("GameNo: %s | ffmpeg video process (PID: %d) terminated with non-ExitError: %v\nFFmpeg Stdout: %s\nFFmpeg Stderr: %s",
+						gameNo, pid, err, stdoutOutput, stderrOutput))
+				}
+			} else {
+				utils.InfoLog(fmt.Sprintf("GameNo: %s | ffmpeg video process (PID: %d) completed successfully.\nFFmpeg Stdout: %s", gameNo, pid, stdoutOutput), string(utils.SuccessMessage))
+			}
+		case <-time.After(time.Duration(videoSnapSetting.Duration+5) * time.Second):
+			utils.ErrorLog(nil, fmt.Sprintf("GameNo: %s | ffmpeg video process (PID: %d) timed out after %d seconds. Killing it.", gameNo, pid, videoSnapSetting.Duration+5))
+			killFfmpegProcess(uint(pid))
+		}
+	}()
+
+	return pid, nil
+}

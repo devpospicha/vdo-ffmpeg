@@ -1,0 +1,40 @@
+version: "3"
+x-common-variables: &common-env
+  TAG: 20241004-UAT-01
+  REGISTRY: registry.gitlab.com/devops1900003/golang
+
+services:
+  nginx:
+    image: nginx:alpine
+    container_name: nginx-proxy
+    environment:
+      - TZ=America/Bogota
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf
+    depends_on:
+      - api-service
+    networks:
+      - app-network
+
+  api-service:
+    build:
+      context: ./api-service
+    platform: linux/amd64
+    image: "pichar/ops-video-snap:${TAG}"
+    restart: always
+    hostname: api-service
+    container_name: api-service
+    environment:
+      - TZ=America/Bogota
+    ports:
+      - 3000:80
+    volumes:
+      - ./config.yml:/app/config/config.yml
+      - ./service-account.json:/app/config/service-account.json
+    networks:
+      - app-network
+networks:
+  app-network:
+    driver: bridge

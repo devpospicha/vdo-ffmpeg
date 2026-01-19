@@ -1,0 +1,20 @@
+database:
+  host: 192.168.29.12
+  username: admin
+  password: 1Qaz@wsx
+  name: ffmpeg_videosnap_db
+  port: 3306
+  driver: mysql
+redis:
+  host: 192.168.50.102
+  port: 6379
+  password: 123456
+secret_key: uhbi49y823ry78923ijrgu803289u3ui23
+RabbitMQURL: "amqp://admin:123@192.168.50.102:5672/"
+
+service:
+  port: 80
+  logPtah: "logs/service-snap.log"
+  http: true
+  rabbitmq: false
+  upload: true
